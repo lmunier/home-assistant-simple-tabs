@@ -145,6 +145,11 @@ export class SimpleTabs extends LitElement {
   private _touchStartTime = 0;
   private _isSwiping = false;
   private _blockSwipeForGesture = false;
+  // Live drag state (finger-following animation)
+  private _isDraggingContent = false;
+  private _dragTargetIndex = -1;
+  private _dragDirection: 'left' | 'right' | null = null;
+  @state() private _liveDragTargetIndex = -1;
 
   static async getConfigElement(): Promise<LovelaceCardEditor> {
     return document.createElement('simple-tabs-editor') as LovelaceCardEditor;
@@ -912,6 +917,22 @@ export class SimpleTabs extends LitElement {
   private _handleTouchStart = (e: TouchEvent): void => {
     if (!this._config?.enable_swipe) return;
 
+    // If a previous drag was interrupted (e.g. incoming notification), clean up immediately
+    if (this._isDraggingContent) {
+      const panels = this._contentEl?.querySelectorAll<HTMLElement>('.tab-panel');
+      if (panels) {
+        const toClean: (HTMLElement | undefined)[] = [
+          panels[this._selectedTabIndex] as HTMLElement | undefined,
+          this._dragTargetIndex !== -1 ? panels[this._dragTargetIndex] as HTMLElement | undefined : undefined,
+        ];
+        for (const p of toClean) {
+          if (p) { p.style.transition = ''; p.style.transform = ''; p.style.willChange = ''; }
+        }
+      }
+      this._contentEl?.classList.remove('dragging');
+      this._resetDragState();
+    }
+
     const touch = e.touches[0];
     this._touchStartX = touch.clientX;
     this._touchStartY = touch.clientY;
@@ -928,6 +949,13 @@ export class SimpleTabs extends LitElement {
     const deltaX = touch.clientX - this._touchStartX;
     const deltaY = touch.clientY - this._touchStartY;
 
+    // Once live drag is active, keep updating the transform on every frame
+    if (this._isDraggingContent) {
+      e.preventDefault();
+      this._applyLiveDragTransform(deltaX);
+      return;
+    }
+
     // Detect swipe intent: horizontal movement must dominate
     if (Math.abs(deltaX) > Math.abs(deltaY) * 2 && Math.abs(deltaX) > 10) {
       if (this._shouldYieldToNestedHorizontalScroll(e, deltaX)) {
@@ -935,17 +963,25 @@ export class SimpleTabs extends LitElement {
       }
 
       this._isSwiping = true;
-      // Prevent scroll when swiping horizontally
       e.preventDefault();
+
+      // Start finger-following drag if animation is enabled
+      if (this._config.swipe_animation) {
+        this._startLiveDrag(deltaX);
+        if (this._isDraggingContent) {
+          this._applyLiveDragTransform(deltaX);
+        }
+      }
     }
   };
 
   private _handleTouchEnd = (e: TouchEvent): void => {
-    if (!this._config?.enable_swipe || !this._touchStartX || !this._isSwiping) {
+    if (!this._config?.enable_swipe || !this._touchStartX) {
       this._touchStartX = 0;
       this._touchStartY = 0;
       this._isSwiping = false;
       this._blockSwipeForGesture = false;
+      if (this._isDraggingContent) this._revertLiveDrag();
       return;
     }
 
@@ -955,15 +991,33 @@ export class SimpleTabs extends LitElement {
     const deltaTime = Date.now() - this._touchStartTime;
     const threshold = this._config.swipe_threshold ?? 50;
 
-    // Reset tracking
+    // Save swiping state before reset
+    const wasSwiping = this._isSwiping;
+
+    // Reset basic tracking
     this._touchStartX = 0;
     this._touchStartY = 0;
     this._isSwiping = false;
     this._blockSwipeForGesture = false;
 
-    // Check if swipe meets criteria
+    // Live drag was in progress — commit (snap to new tab) or spring back
+    if (this._isDraggingContent && this._dragTargetIndex !== -1) {
+      const shouldCommit =
+        Math.abs(deltaX) >= threshold &&
+        deltaTime <= 500 &&
+        Math.abs(deltaY) <= Math.abs(deltaX) / 2;
+      if (shouldCommit) {
+        this._commitLiveDrag(deltaX);
+      } else {
+        this._revertLiveDrag();
+      }
+      return;
+    }
+
+    // Non-animated fallback (swipe_animation: false or no valid drag target)
+    if (!wasSwiping) return;
     if (Math.abs(deltaX) < threshold || deltaTime > 500) return;
-    if (Math.abs(deltaY) > Math.abs(deltaX) / 2) return; // Too much vertical movement
+    if (Math.abs(deltaY) > Math.abs(deltaX) / 2) return;
 
     const currentIndex = this._visibleIndices.indexOf(this._selectedTabIndex);
     if (currentIndex === -1) return;
@@ -978,9 +1032,174 @@ export class SimpleTabs extends LitElement {
     }
 
     if (newIndex !== currentIndex) {
-      this._selectTab(this._visibleIndices[newIndex], true, 'swipe'); // User-initiated
+      this._selectTab(this._visibleIndices[newIndex], true, 'swipe');
     }
   };
+
+  /** Begin a finger-following drag: compute target, expose adjacent panel, hint GPU. */
+  private _startLiveDrag(deltaX: number): void {
+    // Don't interrupt an existing CSS keyframe animation (e.g. from a click)
+    if (this._transitionDirection !== 'none') return;
+
+    const currentVisibleIndex = this._visibleIndices.indexOf(this._selectedTabIndex);
+    if (currentVisibleIndex === -1) return;
+
+    let targetVisibleIndex: number;
+    if (deltaX < 0 && currentVisibleIndex < this._visibleIndices.length - 1) {
+      targetVisibleIndex = currentVisibleIndex + 1;
+    } else if (deltaX > 0 && currentVisibleIndex > 0) {
+      targetVisibleIndex = currentVisibleIndex - 1;
+    } else {
+      return; // At boundary — nothing to swipe to
+    }
+
+    this._dragTargetIndex = this._visibleIndices[targetVisibleIndex];
+    // 'right' = target has higher index (enters from the right side)
+    this._dragDirection = deltaX < 0 ? 'right' : 'left';
+    this._isDraggingContent = true;
+
+    // Asynchronously ensure the adjacent card element exists
+    this._ensureCard(this._dragTargetIndex);
+
+    // Expose the target panel in the render (one Lit re-render)
+    this._liveDragTargetIndex = this._dragTargetIndex;
+
+    // Clip horizontal overflow while panels slide
+    this._contentEl?.classList.add('dragging');
+
+    // Hint GPU compositing for both panels
+    const panels = this._contentEl?.querySelectorAll<HTMLElement>('.tab-panel');
+    if (panels) {
+      const currentPanel = panels[this._selectedTabIndex] as HTMLElement | undefined;
+      const targetPanel = panels[this._dragTargetIndex] as HTMLElement | undefined;
+      if (currentPanel) currentPanel.style.willChange = 'transform';
+      if (targetPanel) targetPanel.style.willChange = 'transform';
+    }
+  }
+
+  /** Apply translateX to both the active panel and the incoming panel, following the finger. */
+  private _applyLiveDragTransform(deltaX: number): void {
+    const contentEl = this._contentEl;
+    if (!contentEl || this._dragTargetIndex === -1) return;
+
+    const containerWidth = contentEl.offsetWidth;
+    const panels = contentEl.querySelectorAll<HTMLElement>('.tab-panel');
+    const currentPanel = panels[this._selectedTabIndex] as HTMLElement | undefined;
+    const targetPanel = panels[this._dragTargetIndex] as HTMLElement | undefined;
+
+    if (!currentPanel) return;
+
+    // Clamp so panels can't travel more than one full container width
+    const clampedDeltaX = Math.max(-containerWidth, Math.min(containerWidth, deltaX));
+
+    // Target starts off-screen in the direction it enters from
+    const targetStartOffset = this._dragDirection === 'right' ? containerWidth : -containerWidth;
+
+    currentPanel.style.transform = `translateX(${clampedDeltaX}px)`;
+    if (targetPanel) {
+      targetPanel.style.transform = `translateX(${targetStartOffset + clampedDeltaX}px)`;
+    }
+  }
+
+  /** Spring-complete the drag: animate both panels to final positions, then commit the tab change. */
+  private _commitLiveDrag(deltaX: number): void {
+    const contentEl = this._contentEl;
+    if (!contentEl) { this._resetDragState(); return; }
+
+    const targetIndex = this._dragTargetIndex;
+    const containerWidth = contentEl.offsetWidth;
+    const panels = contentEl.querySelectorAll<HTMLElement>('.tab-panel');
+    const currentPanel = panels[this._selectedTabIndex] as HTMLElement | undefined;
+    const targetPanel = panels[targetIndex] as HTMLElement | undefined;
+
+    const exitTransform = deltaX < 0 ? `translateX(-${containerWidth}px)` : `translateX(${containerWidth}px)`;
+    const prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const duration = prefersReducedMotion ? '0s' : '0.2s';
+
+    if (currentPanel) {
+      currentPanel.style.transition = `transform ${duration} ease-out`;
+      currentPanel.style.transform = exitTransform;
+    }
+    if (targetPanel) {
+      targetPanel.style.transition = `transform ${duration} ease-out`;
+      targetPanel.style.transform = 'translateX(0)';
+    }
+
+    let settled = false;
+    const settle = (): void => {
+      if (settled) return;
+      settled = true;
+      if (currentPanel) { currentPanel.style.transition = ''; currentPanel.style.transform = ''; currentPanel.style.willChange = ''; }
+      if (targetPanel) { targetPanel.style.transition = ''; targetPanel.style.transform = ''; targetPanel.style.willChange = ''; }
+      contentEl.classList.remove('dragging');
+      this._resetDragState();
+      // Use 'programmatic' so _selectTab skips the CSS keyframe (we handled animation manually)
+      this._selectTab(targetIndex, true, 'programmatic');
+    };
+
+    if (targetPanel && !prefersReducedMotion) {
+      targetPanel.addEventListener('transitionend', settle, { once: true });
+      setTimeout(settle, 300); // safety fallback in case transitionend doesn't fire
+    } else {
+      settle();
+    }
+  }
+
+  /** Spring the panels back to their original positions, cancelling the drag. */
+  private _revertLiveDrag(): void {
+    const contentEl = this._contentEl;
+    if (!contentEl) { this._resetDragState(); return; }
+
+    const targetIndex = this._dragTargetIndex;
+    const direction = this._dragDirection;
+    const containerWidth = contentEl.offsetWidth;
+    const panels = contentEl.querySelectorAll<HTMLElement>('.tab-panel');
+    const currentPanel = panels[this._selectedTabIndex] as HTMLElement | undefined;
+    const targetPanel = targetIndex !== -1 ? panels[targetIndex] as HTMLElement | undefined : undefined;
+
+    const targetRevertTransform = direction === 'right'
+      ? `translateX(${containerWidth}px)`
+      : `translateX(-${containerWidth}px)`;
+    const prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const duration = prefersReducedMotion ? '0s' : '0.25s';
+
+    if (currentPanel) {
+      currentPanel.style.transition = `transform ${duration} ease`;
+      currentPanel.style.transform = 'translateX(0)';
+    }
+    if (targetPanel) {
+      targetPanel.style.transition = `transform ${duration} ease`;
+      targetPanel.style.transform = targetRevertTransform;
+    }
+
+    let settled = false;
+    const settle = (): void => {
+      if (settled) return;
+      settled = true;
+      if (currentPanel) { currentPanel.style.transition = ''; currentPanel.style.transform = ''; currentPanel.style.willChange = ''; }
+      if (targetPanel) { targetPanel.style.transition = ''; targetPanel.style.transform = ''; targetPanel.style.willChange = ''; }
+      contentEl.classList.remove('dragging');
+      this._resetDragState();
+    };
+
+    const refPanel = currentPanel ?? targetPanel;
+    if (refPanel && !prefersReducedMotion) {
+      refPanel.addEventListener('transitionend', settle, { once: true });
+      setTimeout(settle, 400); // safety fallback
+    } else {
+      settle();
+    }
+  }
+
+  /** Reset all live drag fields; setting _liveDragTargetIndex triggers a Lit re-render to hide the adjacent panel. */
+  private _resetDragState(): void {
+    this._isDraggingContent = false;
+    this._dragTargetIndex = -1;
+    this._dragDirection = null;
+    this._liveDragTargetIndex = -1;
+  }
+
+
 
   private _selectTab(index: number, userInitiated = false, trigger: 'swipe' | 'click' | 'programmatic' = 'programmatic'): void {
     if (index === this._selectedTabIndex) return;
@@ -1081,18 +1300,20 @@ export class SimpleTabs extends LitElement {
          ${this._cards.map((card, index) => {
       const isSelected = index === this._selectedTabIndex;
       const isPrevious = index === this._prevSelectedTabIndex && this._transitionDirection !== 'none';
-      const isHidden = !isSelected && !isPrevious;
+      const isDragTarget = index === this._liveDragTargetIndex;
+      const isHidden = !isSelected && !isPrevious && !isDragTarget;
 
       let className = 'tab-panel';
       if (isSelected) className += ' active';
       if (isPrevious) className += ' previous';
+      if (isDragTarget && !isSelected) className += ' drag-target';
       if (this._transitionDirection !== 'none') {
         className += ` slide-${this._transitionDirection}`;
       }
 
       return html`
                <div class="${className}" ?hidden=${isHidden}>
-                  ${isSelected || isPrevious ? card : ''}
+                  ${isSelected || isPrevious || isDragTarget ? card : ''}
                </div>
              `;
     })}
@@ -1364,6 +1585,18 @@ export class SimpleTabs extends LitElement {
             transform: none;
             opacity: 1;
         }
+    }
+
+    /* Live drag: clip horizontal overflow while panels are moving with a finger */
+    .content-container.dragging {
+        overflow-x: hidden;
+        overflow-y: visible;
+    }
+
+    /* Drag-target panel: visible during live drag, non-interactive */
+    .content-container.animate .tab-panel.drag-target {
+        display: block;
+        pointer-events: none;
     }
   `;
 }

@@ -18,8 +18,9 @@ Subscribe to Youtube channel: https://www.youtube.com/@My_Smart_Home
 - Per-tab icon, title, badge rules, badge display mode, and deep-link `id`
 - Dynamic tab visibility with `entity`, `template`, and `user` conditions
 - Dynamic default tab rules
-- Swipe navigation with automatic nested horizontal-scroll detection
-- Optional swipe animations
+- Swipe navigation with **live finger-following drag** (panels track the finger in real time)
+- Automatic nested horizontal-scroll detection (nested scrollable content is still usable)
+- Optional swipe animations (set `swipe_animation: false` to use instant switching instead)
 - Optional tab memory (`false`, `true`, `per_device`)
 - Optional haptic feedback on supported devices
 - Extensive style options for tabs and container
@@ -117,7 +118,7 @@ tabs:
 | `button_padding`| string | Optional | Padding inside each button | 12px |
 | `tab_position` | string | Optional | Position of tabs. (`top`, `bottom`) | `'top'` |
 | `enable_swipe` | boolean | Optional | Enable swipe gestures to switch tabs on mobile. | `true` |
-| `swipe_animation` | boolean | Optional | Enable animated transitions for swipe gestures. | `true` |
+| `swipe_animation` | boolean | Optional | Enable live drag animations for swipe gestures. When `true` (default), the content panels follow the finger in real time and snap/spring on release. When `false`, the card switches instantly once the threshold is reached. | `true` |
 | `tab_click_animation` | boolean | Optional | Enable animated transitions when changing tabs by clicking the tab buttons. | `true` |
 | `swipe_threshold` | number | Optional | Pixels of movement required to trigger a swipe. | `50` |
 | `remember_tab` | boolean/string | Optional | Remember last selected tab. (`false`, `true`, `'per_device'`) | `false` |
@@ -275,7 +276,8 @@ tabs:
 
 - If changes don't appear, hard refresh the browser/app cache after updating.
 - Nested sliders/carousels and horizontally scrollable content are detected automatically, so they should keep working without card-specific whitelists.
-- If a custom element still needs to opt out, add `data-no-swipe` on the element that receives the touch gesture.
+- If a custom element still needs to opt out of swipe detection, add `data-no-swipe` on the element that receives the touch gesture.
+- The live drag animation respects `prefers-reduced-motion`: the finger-following movement is kept, but the snap/spring transition on release is instant.
 - For best performance on heavy dashboards, keep `pre-load: false` (default).
 
 ## Changelog
